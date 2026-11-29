@@ -9,16 +9,20 @@ import pytest
 from PIL import Image
 
 from multivision_db import (
-    AnalysisRecord,
+    Analysis,
+    AnalysisResult,
     AudioState,
+    Comment,
     Database,
+    Frame,
     InvalidSnapshotError,
     KeypointAdjustment,
     LibraryVideo,
+    Movement,
     RecordNotFoundError,
     SnapshotInfo,
-    TrackFrame,
 )
+from multivision_db.media import FRAME
 from multivision_db.usage import ModuleCall
 
 POINTS = [[100.0 + i, 200.0 + i, 0.9] for i in range(17)]
@@ -45,52 +49,73 @@ def jpeg(width=8, height=6) -> bytes:
 def test_the_video_library(database):
     video = add_video(database, "Class.MOV")
     assert video.file.endswith(".mov") and database.videos.file_path(video.id).read_bytes() == b"\x00" * 1234
-    assert database.videos.thumbnail_path(video.id).read_bytes() == b"\xff\xd8thumb"
+    assert database.videos.thumbnail(video.id) == b"\xff\xd8thumb"  # in the media store, not a file
+    assert not (database.videos.folder / f"{video.id}.jpg").exists()
     assert video.media_key == "Class.MOV|1234" and video.to_api()["url"] == f"/api/videos/{video.id}/file"
     renamed = database.videos.update(video.id, name="Lesson 1.avi", notes="pliés")
     assert renamed.name == "Lesson 1.MOV" and renamed.notes == "pliés"  # the extension is kept
     assert [item.id for item in database.videos.list()] == [video.id]
+    database.media.put_picture(video.id, FRAME, 0, b"\xff\xd8frame")
     database.videos.delete(video.id)
+    assert list(database.media.items(video.id)) == []  # its thumbnail and frames' pictures go with it
     assert not (database.videos.folder / video.file).exists()
     with pytest.raises(RecordNotFoundError):
         database.videos.get(video.id)
 
 
-def test_analysis_and_sound_states(database):
-    assert database.analysis_states.get("v1") is None
-    database.analysis_states.save(AnalysisRecord("v1", "running", 0.4, 60, settings={"fps": 15.0}))
-    record = database.analysis_states.get("v1")
-    assert (record.status, record.progress, record.settings) == ("running", 0.4, {"fps": 15.0})
-    assert list(database.analysis_states.all()) == ["v1"]
-    database.analysis_states.delete("v1")
-    assert database.analysis_states.all() == {}
+def test_an_analysis_in_its_tables(database):
+    analyses = database.analyses
+    assert analyses.get("v1") is None
+    analyses.save(Analysis("v1", "run1", "running", fps=15.0, width=640, height=480, hold=4))
+    analyses.set_progress("v1", 0.4)
+    assert (analyses.get("v1").progress, analyses.get("v1").settings["hold"]) == (0.4, 4)
+    frames = [Frame(i, i / 15, 1, 0.9, {"x1": 1, "y1": 2, "x2": 3, "y2": 4}, POINTS, motion=0.01) for i in range(30)]
+    frames[3] = Frame(3, 0.2, 0)  # no dancer
+    movements = [Movement(0.4, 1.2, "plié", 0.9)]
+    comments = [Comment(0.8, "left_leg", "warn", "Knee straight", 160, ">= 170")]
+    analyses.replace_result("v1", AnalysisResult(frames, movements, comments))
+    assert [f.frame for f in analyses.frames("v1", 0.5, 0.7)] == [8, 9, 10] and analyses.counts() == {"v1": 30}
+    assert analyses.frame("v1", 3).keypoints is None
+    assert analyses.frame("v1", 1).box == {"x1": 1, "y1": 2, "x2": 3, "y2": 4}
+    assert analyses.frame_near("v1", 0.34, 0.04).frame == 5 and analyses.frame_near("v1", 9.0, 0.04) is None
+    assert analyses.movements("v1")[0].step == "plié" and analyses.comments("v1")[0].value == 160
+    # a correction keeps YOLO's keypoints once; undoing it brings them back
+    moved = [[x + 5, y, c] for x, y, c in POINTS]
+    analyses.correct("v1", 2, moved)
+    corrected = analyses.correct("v1", 2, [[x + 9, y, c] for x, y, c in POINTS])
+    assert corrected.corrected and corrected.detected_keypoints == POINTS and corrected.keypoints[0][0] == 109
+    assert [f.frame for f in analyses.corrected("v1")] == [2]
+    assert analyses.restore("v1", 2).keypoints == POINTS and not analyses.frame("v1", 2).corrected
+    assert analyses.correct("v1", 3, POINTS).detected_keypoints == []  # YOLO saw no dancer there
+    assert analyses.restore("v1", 3).keypoints is None
+    # a new analysis replaces the frames, movements and comments
+    analyses.replace_result("v1", AnalysisResult([Frame(0, 0.0)]))
+    assert analyses.counts() == {"v1": 1} and analyses.movements("v1") == [] and analyses.comments("v1") == []
+    analyses.delete("v1")
+    assert analyses.get("v1") is None and analyses.frames("v1") == []
     database.audio_states.save(AudioState("v1", "done", report={"notes": ["cleaned"]}))
     assert database.audio_states.get("v1").report == {"notes": ["cleaned"]}
     database.audio_states.delete("v1")
     assert database.audio_states.get("v1") is None
 
 
-def test_keypoint_tracks_replace_the_span_analysed_again(database):
-    tracks = database.keypoint_tracks
-    tracks.save(
-        "class.mp4|1", [TrackFrame(t / 10, POINTS, None, {"width": 640, "height": 480}, None) for t in range(10)]
-    )
-    assert tracks.count("class.mp4|1") == 10
-    tracks.save("class.mp4|1", [TrackFrame(0.25, POINTS, None, None, "plié", adjusted=True)])  # one moment, again
-    assert [frame.source_time for frame in tracks.frames("class.mp4|1", 0.2, 0.3)] == [0.2, 0.25, 0.3]
-    assert tracks.rename("class.mp4|1", "lesson.mp4|1") == 11 and tracks.counts() == {"lesson.mp4|1": 11}
-    assert tracks.delete("lesson.mp4|1") == 11
-
-
 def test_history_sessions_and_adjustments(database):
     history = database.history
     analysis_id = history.save_analysis({"fused": [{"step": "arabesque"}]}, [Image.new("RGB", (3000, 1000))], "Pose")
-    assert history.list_analyses()[0]["top"] == "arabesque"
+    assert history.list_analyses()[0]["top"] == "arabesque" and history.list_analyses()[0]["frames"] == 1
     with Image.open(history.analysis_picture(analysis_id, 0)) as stored:
         assert max(stored.size) == 1600  # stored resized
-    session_id = history.save_session({"duration_s": 4, "frames": 60, "counts": {"plié": 2}}, "Class")
+    events = [{"step": "plié", "start": 0, "end": 1}, {"step": "plié", "start": 2, "end": 3}]
+    session_id = history.save_session({"duration_s": 4, "frames": 60, "counts": {"plié": 9}, "events": events}, "Class")
     history.rename_session(session_id, "Morning class")
-    assert history.list_sessions()[0]["title"] == "Morning class" and history.get_session(session_id)["frames"] == 60
+    session = history.get_session(session_id)
+    assert history.list_sessions()[0]["title"] == "Morning class" and session["frames"] == 60
+    assert session["counts"] == {"plié": 2} and history.list_sessions()[0]["counts"] == {"plié": 2}  # from the events
+    import sqlite3
+
+    with sqlite3.connect(database.path) as connection:
+        stored = connection.execute("SELECT data FROM live_sessions").fetchone()[0]
+    assert "counts" not in stored and "duration_s" not in stored  # each value once
     adjustment = KeypointAdjustment("class.mp4|1", 1.2345, POINTS, {"x1": 0, "y1": 0, "x2": 1, "y2": 1}, {"width": 320})
     history.save_adjustment(adjustment)
     [saved] = history.list_adjustments("class.mp4|1")
@@ -160,4 +185,4 @@ def test_raw_editing_of_a_row(database):
         database.rows.update("pictures", {"key": "k"}, "size", 1)
     with pytest.raises(RecordNotFoundError):
         database.rows.update("videos", {"id": "nope"}, "notes", "x")
-    assert database.rows.key_columns("video_keypoints") == ["media_key", "source_time"]
+    assert database.rows.key_columns("frames") == ["video_id", "frame"]
