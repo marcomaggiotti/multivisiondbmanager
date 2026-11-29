@@ -1,7 +1,7 @@
 [project]
 name = "multivision-db"
-version = "0.1.0"
-description = "Saving, editing and managing the data of the MultiVision AI Manager: SQLite tables, the picture store, the command line"
+version = "0.2.0"
+description = "Saving, editing and managing the data of the MultiVision AI Manager: SQLite tables, the media store, the command line"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -33,3 +33,6 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_upgrade.py" = ["E501"]  # the old layout's tables, one CREATE statement per line

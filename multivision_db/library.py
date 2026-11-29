@@ -1,11 +1,11 @@
 """The video library: videos uploaded (or cut, or made) once, then chosen anywhere in the app.
 
-    <data_dir>/videos/<id>.<ext>        the video
-    <data_dir>/videos/<id>.jpg          its thumbnail
+    <data_dir>/videos/<id>.<ext>        the video file
     table ``videos``                    the records
+    media store, pictures               its thumbnail (kind "thumbnail")
 
 Reading the video (its duration, size, a thumbnail) is the application's job: it moves the
-file to ``reserve``'s path, probes it, then ``insert``s the record and saves the thumbnail.
+file to ``reserve``'s path, probes it, then ``insert``s the record with its thumbnail.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from multivision_db.core import RecordNotFoundError, SqliteStore, new_id
+from multivision_db.media import THUMBNAIL, MediaStore
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS videos ("
@@ -54,9 +55,10 @@ class LibraryVideo:
 class VideoStore(SqliteStore):
     SCHEMA = (SCHEMA,)
 
-    def __init__(self, data_dir: Path, database_path: Path) -> None:
+    def __init__(self, data_dir: Path, database_path: Path, media: MediaStore) -> None:
         self.folder = Path(data_dir) / "videos"
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.media = media
         super().__init__(database_path)
 
     # --- adding -----------------------------------------------------------------------
@@ -68,7 +70,7 @@ class VideoStore(SqliteStore):
     def insert(self, video: LibraryVideo, thumbnail: bytes | None = None) -> LibraryVideo:
         """Record a video whose file is in place (at ``reserve``'s path)."""
         if thumbnail is not None:
-            (self.folder / f"{video.id}.jpg").write_bytes(thumbnail)
+            self.media.put_picture(video.id, THUMBNAIL, 0, thumbnail)
         with self._connect() as connection:
             connection.execute(f"INSERT INTO videos ({COLUMNS}) VALUES ({', '.join('?' * 11)})", astuple(video))
         return video
@@ -102,15 +104,15 @@ class VideoStore(SqliteStore):
     def delete(self, video_id: str) -> None:
         video = self.get(video_id)
         (self.folder / video.file).unlink(missing_ok=True)
-        (self.folder / f"{video.id}.jpg").unlink(missing_ok=True)
+        self.media.delete_pictures(video.id)  # its thumbnail and its frames' pictures
         with self._connect() as connection:
             connection.execute("DELETE FROM videos WHERE id = ?", (video_id,))
 
     def file_path(self, video_id: str) -> Path:
         return self.folder / self.get(video_id).file
 
-    def thumbnail_path(self, video_id: str) -> Path:
-        return self.folder / f"{self.get(video_id).id}.jpg"
+    def thumbnail(self, video_id: str) -> bytes | None:
+        return self.media.picture(self.get(video_id).id, THUMBNAIL, 0)
 
 
 def astuple(video: LibraryVideo) -> tuple:

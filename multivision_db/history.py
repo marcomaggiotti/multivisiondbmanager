@@ -1,12 +1,17 @@
-"""History of picture analyses, live sessions and keypoint adjustments: SQLite for the
-records, JPEG files for the pictures of an analysis.
+"""Picture analyses, live sessions and keypoint adjustments.
 
-A keypoint adjustment is the user's corrected position of a dancer's keypoints at one moment
-of a video (or in one picture), stored per media (``media_key``: a file's name and size) and
-per time inside it (``source_time``, seconds; 0 for a picture).
+    picture_analyses       the Analysis tab's analyses of pictures (pose, angles, CLIP, VLM, fused)
+                           and their pictures in <data_dir>/analyses/<id>/<index>.jpg
+    live_sessions          camera sessions: title, duration, frames as columns; the rest (dancer,
+                           events, comments, per-frame series) as JSON
+    keypoint_adjustments   keypoints corrected by hand on media that is not an analysed library
+                           video (a picture, a file chosen in the browser): per media
+                           (``media_key``: a file's name and size) and time (``source_time``,
+                           seconds; 0 for a picture). A library video's corrections are its
+                           frames' (``analysis.py``), stored there only.
 
-    <data_dir>/manager.sqlite3
-    <data_dir>/analyses/<id>/<picture index>.jpg
+Each value is stored once: an analysis' best step and picture count, a session's counts are
+computed when read (from the result, the files, the events).
 """
 
 from __future__ import annotations
@@ -22,10 +27,11 @@ from PIL import Image
 from multivision_db.core import MAIN_DATABASE, RecordNotFoundError, SqliteStore, new_id
 
 STORED_PICTURE_MAX_SIDE = 1600
+SESSION_COLUMNS = ("id", "title", "created", "duration_s", "frames")  # columns of live_sessions, not in its JSON
+SESSION_COMPUTED = ("counts",)  # counted from the events when read
 
 HISTORY_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS analyses ("
-    "id TEXT PRIMARY KEY, created REAL, title TEXT, frames INTEGER, top TEXT, result TEXT)",
+    "CREATE TABLE IF NOT EXISTS picture_analyses (id TEXT PRIMARY KEY, created REAL, title TEXT, result TEXT)",
     "CREATE TABLE IF NOT EXISTS live_sessions ("
     "id TEXT PRIMARY KEY, created REAL, title TEXT, duration REAL, frames INTEGER, data TEXT)",
     "CREATE TABLE IF NOT EXISTS keypoint_adjustments ("
@@ -75,7 +81,7 @@ class HistoryStore(SqliteStore):
     def _analysis_dir(self, analysis_id: str) -> Path:
         return self.data_dir / "analyses" / Path(analysis_id).name  # no path traversal
 
-    # --- analyses -------------------------------------------------------------------
+    # --- picture analyses -------------------------------------------------------------
     def save_analysis(self, result: dict, pictures: list[Image.Image], title: str | None = None) -> str:
         analysis_id = new_id()
         folder = self._analysis_dir(analysis_id)
@@ -84,28 +90,31 @@ class HistoryStore(SqliteStore):
             stored = picture.copy()
             stored.thumbnail((STORED_PICTURE_MAX_SIDE, STORED_PICTURE_MAX_SIDE))
             stored.save(folder / f"{index}.jpg", quality=90)
-        top_movement = result["fused"][0]["step"] if result.get("fused") else None
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO analyses VALUES (?, ?, ?, ?, ?, ?)",
-                (analysis_id, time.time(), title or "", len(pictures), top_movement, json.dumps(result)),
+                "INSERT INTO picture_analyses VALUES (?, ?, ?, ?)",
+                (analysis_id, time.time(), title or "", json.dumps(result)),
             )
         return analysis_id
 
     def list_analyses(self, limit: int = 50) -> list[dict]:
+        """Newest first; ``top``: the best step (from the result), ``frames``: its pictures."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, created, title, frames, top FROM analyses ORDER BY created DESC LIMIT ?", (limit,)
+                "SELECT id, created, title, json_extract(result, '$.fused[0].step') FROM picture_analyses "
+                "ORDER BY created DESC LIMIT ?",
+                (limit,),
             ).fetchall()
         return [
-            {"id": analysis_id, "created": created, "title": title, "frames": frames, "top": top}
-            for analysis_id, created, title, frames, top in rows
-        ]
+            {"id": analysis_id, "created": created, "title": title, "top": top,
+             "frames": len(list(self._analysis_dir(analysis_id).glob("*.jpg")))}
+            for analysis_id, created, title, top in rows
+        ]  # fmt: skip
 
     def get_analysis(self, analysis_id: str) -> dict:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT result, created, title FROM analyses WHERE id = ?", (analysis_id,)
+                "SELECT result, created, title FROM picture_analyses WHERE id = ?", (analysis_id,)
             ).fetchone()
         if row is None:
             raise RecordNotFoundError(f"analysis {analysis_id!r} not found")
@@ -120,24 +129,21 @@ class HistoryStore(SqliteStore):
 
     def delete_analysis(self, analysis_id: str) -> None:
         with self._connect() as connection:
-            connection.execute("DELETE FROM analyses WHERE id = ?", (analysis_id,))
+            connection.execute("DELETE FROM picture_analyses WHERE id = ?", (analysis_id,))
         shutil.rmtree(self._analysis_dir(analysis_id), ignore_errors=True)
 
     # --- live sessions --------------------------------------------------------------
     def save_session(self, session: dict, title: str | None = None) -> str:
+        """Title, duration and frame count go to their columns; the counts are not kept (they are
+        counted from the events); the rest is the JSON."""
         session_id = session.get("id") or new_id()
+        data = {key: value for key, value in session.items() if key not in (*SESSION_COLUMNS, *SESSION_COMPUTED)}
         with self._connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO live_sessions VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    session_id,
-                    time.time(),
-                    title or "",
-                    session.get("duration_s") or 0,
-                    session.get("frames") or 0,
-                    json.dumps(session),
-                ),
-            )
+                (session_id, time.time(), title or session.get("title") or "", session.get("duration_s") or 0,
+                 session.get("frames") or 0, json.dumps(data)),
+            )  # fmt: skip
         return session_id
 
     def list_sessions(self, limit: int = 50) -> list[dict]:
@@ -147,26 +153,22 @@ class HistoryStore(SqliteStore):
                 (limit,),
             ).fetchall()
         return [
-            {
-                "id": session_id,
-                "created": created,
-                "title": title,
-                "duration_s": duration,
-                "frames": frames,
-                "counts": json.loads(data).get("counts", {}),
-            }
+            {"id": session_id, "created": created, "title": title, "duration_s": duration, "frames": frames,
+             "counts": counted(json.loads(data).get("events", []))}
             for session_id, created, title, duration, frames, data in rows
-        ]
+        ]  # fmt: skip
 
     def get_session(self, session_id: str) -> dict:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT data, title, created FROM live_sessions WHERE id = ?", (session_id,)
+                "SELECT data, title, created, duration, frames FROM live_sessions WHERE id = ?", (session_id,)
             ).fetchone()
         if row is None:
             raise RecordNotFoundError(f"session {session_id!r} not found")
-        data, title, created = row
-        return {**json.loads(data), "title": title, "created": created}
+        data, title, created, duration, frames = row
+        session = json.loads(data)
+        return {**session, "id": session_id, "title": title, "created": created, "duration_s": duration,
+                "frames": frames, "counts": counted(session.get("events", []))}  # fmt: skip
 
     def rename_session(self, session_id: str, title: str) -> None:
         with self._connect() as connection:
@@ -222,3 +224,11 @@ class HistoryStore(SqliteStore):
             )
         if not deleted.rowcount:
             raise RecordNotFoundError(f"no adjustment at {source_time} s for {media_key!r}")
+
+
+def counted(events: list[dict]) -> dict[str, int]:
+    """How many times each step was performed (from the events)."""
+    counts: dict[str, int] = {}
+    for event in events:
+        counts[event["step"]] = counts.get(event["step"], 0) + 1
+    return counts
