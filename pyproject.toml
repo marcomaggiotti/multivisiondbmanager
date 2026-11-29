@@ -1,0 +1,35 @@
+[project]
+name = "multivision-db"
+version = "0.1.0"
+description = "Saving, editing and managing the data of the MultiVision AI Manager: SQLite tables, the picture store, the command line"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0",  # analysis pictures are stored resized; snapshots are checked to be pictures
+]
+
+[project.optional-dependencies]
+# the picture store in Azure Blob Storage (MANAGER_PICTURE_STORE=azure)
+azure = ["azure-storage-blob>=12.19"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+multivision-db = "multivision_db.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["multivision_db*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
