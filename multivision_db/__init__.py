@@ -14,6 +14,7 @@ Every table lives here, each behind a store class (the application never writes 
     .documents(kind)            prompts, workflows, pipelines, agent systems, flows
     .pictures                   the blob store: SQLite now, Azure Blob Storage later
     .frame_records              everything stored about one frame, table by table
+    .rows                       raw editing: one column of one row, as given (keys refused)
 
 ``multivision-db`` (``cli.py``) manages the data from a terminal: what it holds, its
 tables, a frame's record, moving the pictures to Azure, backups, checks and clean-ups.
@@ -26,6 +27,7 @@ from pathlib import Path
 from multivision_db.captions import CaptionStore
 from multivision_db.core import MAIN_DATABASE, RecordNotFoundError, new_id
 from multivision_db.documents import DocumentStore
+from multivision_db.editing import EditError, RowEditor
 from multivision_db.frame_record import FrameRecords, Section
 from multivision_db.history import HistoryStore, KeypointAdjustment
 from multivision_db.keypoints import KeypointTrackStore, TrackFrame
@@ -40,7 +42,8 @@ __version__ = "0.1.0"
 
 __all__ = [
     "MAIN_DATABASE", "DATABASE_FILE", "AnalysisRecord", "AnalysisStates", "AudioState", "AudioStates", "CaptionStore",
-    "Database", "DatabasePictureStore", "DocumentStore", "FrameRecords", "HistoryStore", "InvalidSnapshotError",
+    "Database", "DatabasePictureStore", "DocumentStore",
+    "EditError", "RowEditor", "FrameRecords", "HistoryStore", "InvalidSnapshotError",
     "KeypointAdjustment", "KeypointTrackStore", "LibraryVideo", "ModuleCall", "PictureStore", "RecordNotFoundError",
     "Section", "Snapshot", "SnapshotInfo", "SnapshotLibrary", "TrackFrame", "UsageHistory", "VideoNote", "VideoNotes",
     "VideoStore", "create_picture_store", "new_id",
@@ -66,6 +69,7 @@ class Database:
         self.usage = UsageHistory(self.data_dir, self.path)
         self.pictures = pictures or DatabasePictureStore(self.data_dir / DATABASE_FILE)
         self.frame_records = FrameRecords(self.path, self.videos, self.pictures)
+        self.rows = RowEditor(self.path)
 
     def documents(self, kind: str) -> DocumentStore:
         """The saved documents of one kind: prompt, workflow, pipeline, agent_system, flow."""

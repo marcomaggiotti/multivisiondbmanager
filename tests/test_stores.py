@@ -140,3 +140,24 @@ def test_documents_and_usage(database):
     found, total = database.usage.search(module="yolo")
     assert total == 1 and found[0].summary == "1 person"
     assert database.usage.stats()["modules"]["yolo"]["calls"] == 1 and database.usage.clear() == 1
+
+
+def test_raw_editing_of_a_row(database):
+    from multivision_db import EditError
+
+    video = add_video(database)
+    row = database.rows.update("videos", {"id": video.id}, "duration", "12.5")
+    assert row["duration"] == 12.5 and database.videos.get(video.id).duration == 12.5
+    database.captions.save(video.id, {"captions": []})
+    row = database.rows.update("video_captions", {"video_id": video.id}, "data", {"captions": [], "anticipation": 1})
+    assert row["data"]["anticipation"] == 1  # stored as JSON, read back decoded
+    assert database.rows.update("videos", {"id": video.id}, "parent_id", None)["parent_id"] is None
+    with pytest.raises(EditError, match="identifies the row"):
+        database.rows.update("videos", {"id": video.id}, "id", "x")
+    with pytest.raises(EditError, match="number"):
+        database.rows.update("videos", {"id": video.id}, "width", "wide")
+    with pytest.raises(EditError, match="cannot be edited"):
+        database.rows.update("pictures", {"key": "k"}, "size", 1)
+    with pytest.raises(RecordNotFoundError):
+        database.rows.update("videos", {"id": "nope"}, "notes", "x")
+    assert database.rows.key_columns("video_keypoints") == ["media_key", "source_time"]

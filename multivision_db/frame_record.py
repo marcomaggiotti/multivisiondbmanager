@@ -38,6 +38,7 @@ class Section:
     holds: str  # what this table holds for the frame
     query: str  # how the rows were selected, values included
     rows: list[dict] = field(default_factory=list)
+    key: list[str] = field(default_factory=list)  # the columns identifying a row (empty: not a table row)
 
 
 def _decoded(value):
@@ -48,6 +49,13 @@ def _decoded(value):
         except ValueError:
             return value
     return value
+
+
+def _primary_key(database: Path, table: str) -> list[str]:
+    if not database.exists():
+        return []
+    with sqlite3.connect(database) as connection:
+        return [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")') if row[5]]
 
 
 def _shown(value) -> str:
@@ -82,7 +90,8 @@ class FrameRecords:
         query = f"SELECT {columns} FROM {table} WHERE {where}"
         for value in params:
             query = query.replace("?", _shown(value), 1)
-        return Section(database.name, table, holds, query, _select(database, table, columns, where, params))
+        rows = _select(database, table, columns, where, params)
+        return Section(database.name, table, holds, query, rows, _primary_key(database, table))
 
     def frame_record(self, video_id: str, seconds: float, computed: Computed | None = None) -> dict:
         """The analysed frame nearest to ``seconds``; ``computed`` adds the application's sections."""
